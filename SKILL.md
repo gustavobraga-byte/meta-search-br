@@ -1,3 +1,8 @@
+---
+name: meta-search-br
+description: Busca unificada em 7 bases acadêmicas (PubMed, SciELO, LILACS, BDTD, OpenAlex, arXiv, bioRxiv/medRxiv) com deduplicação por DOI e export BibTeX/CSV. Use SEMPRE que o usuário precisar de revisão de literatura, artigos para TCC/dissertação/tese, mapa bibliométrico, quem-citou-um-paper, teses brasileiras ou cruzamento multi-base. Nunca inventa referências — só retorna o que as APIs oficiais responderem.
+---
+
 # skill-meta-search-br
 
 > Busca unificada em **7 bases de dados acadêmicas** com deduplicação automática por DOI e export BibTeX/CSV.
@@ -25,9 +30,9 @@ Ative esta skill SEMPRE que o usuário precisar:
 | Base | Conteúdo | Cobertura | API | Status |
 |---|---|---|---|---|
 | **PubMed** | Literatura biomédica | Global | NCBI E-utilities | ✅ Confiável |
-| **SciELO** | Periódicos brasileiros/Ibero-Americanos | Brasil + região | api.scielo.org | ✅ Confiável |
+| **SciELO** | Periódicos brasileiros/Ibero-Americanos | Brasil + região | search.scielo.org | ⚠️ Best-effort (WAF bloqueia robôs; usar portal) |
 | **LILACS** | Literatura latino-americana em saúde | LATAM | BVS API | ⚠️ Best-effort |
-| **BDTD** | Teses e dissertações brasileiras | Brasil | OAI-PMH (IBICT) | ⚠️ Best-effort |
+| **BDTD** | Teses e dissertações brasileiras (via índice OpenAlex — OAI desativado) | Brasil | OpenAlex `type:dissertation` | ⚠️ Best-effort (registros com `source=openalex`) |
 | **OpenAlex** | Catálogo scholarly (210M papers) | Global | api.openalex.org | ✅ Confiável |
 | **arXiv** | Preprints STEM | Global | export.arxiv.org | ✅ Confiável |
 | **bioRxiv/medRxiv** | Preprints bio/medicina | Global | api.biorxiv.org | ✅ Confiável |
@@ -57,8 +62,12 @@ pip install biopython  # alternativa ao urllib para PubMed
 
 ### Interface de alto nível (recomendada)
 
+Execute a partir do diretório da skill (ou adicione-o ao `sys.path`):
+
 ```python
-from skills.meta_search_br import MetaSearch
+import sys
+sys.path.insert(0, "/home/gustavo/.agents/skills/meta-search-br")  # ajuste o caminho
+from meta_search import MetaSearch
 
 ms = MetaSearch()
 
@@ -84,7 +93,8 @@ ms.export_csv(papers, "revisao.csv")
 ### Interface programática (por base)
 
 ```python
-from skills.meta_search_br.sources import PubMed, SciELO, OpenAlex
+from meta_search import MetaSearch
+from sources import PubMed, SciELO, OpenAlex
 
 # PubMed
 pubmed = PubMed()
@@ -142,7 +152,7 @@ Esta skill:
 - ✅ Implementa **rate limiting** respeitoso (≤3 req/s para PubMed)
 - ✅ Documenta todas as transformações no `raw` payload
 
-Em caso de violação, reporte a `gustavo.braga@ufv.br` (ver SECURITY.md do PesquisAI).
+Em caso de violação, reporte ao mantenedor do PesquisAI.
 
 ## Licença
 

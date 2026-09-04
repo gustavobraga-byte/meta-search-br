@@ -37,6 +37,8 @@ logger = logging.getLogger("pesquisai.meta_search")
 AVAILABLE_SOURCES = ("pubmed", "scielo", "lilacs", "bdtd", "openalex", "arxiv", "biorxiv")
 
 # ── Rate limit (segundos entre requisições por host) ────────────
+# Chaveado por HOST (não por URL): URLs diferentes do mesmo host
+# compartilham o throttle. Valores por fonte original abaixo.
 RATE_LIMITS = {
     "pubmed": 0.4,        # 3 req/s sem API key (limite NCBI)
     "scielo": 1.0,
@@ -46,6 +48,17 @@ RATE_LIMITS = {
     "arxiv": 3.0,         # arXiv recomenda ≥3s
     "biorxiv": 1.0,
 }
+
+HOST_LIMITS = {
+    "eutils.ncbi.nlm.nih.gov": 0.4,
+    "search.scielo.org": 1.0,
+    "articlemeta.scielo.org": 1.0,
+    "pesquisa.bvsalud.org": 1.5,
+    "api.openalex.org": 0.1,
+    "export.arxiv.org": 3.0,
+    "api.biorxiv.org": 1.0,
+}
+_DEFAULT_LIMIT = 0.5
 
 # ── User-Agent identificável (OpenAlex exige) ──────────────────
 USER_AGENT = "PesquisAI-meta-search-br/0.1 (https://github.com/gustavobraga-byte/PesquisAI; mailto:gustavo.braga@ufv.br)"
@@ -101,15 +114,18 @@ class Paper:
 # ════════════════════════════════════════════════════════════════
 
 def _http_get(url: str, timeout: float = 15.0, last_rate: dict | None = None) -> bytes:
-    """GET HTTP com User-Agent e rate limiting opcional."""
-    if last_rate is not None and url in last_rate:
-        elapsed = time.time() - last_rate[url]
-        if elapsed < RATE_LIMITS.get("default", 0.5):
-            time.sleep(RATE_LIMITS.get("default", 0.5) - elapsed)
+    """GET HTTP com User-Agent e rate limiting por host."""
+    host = urllib.parse.urlparse(url).hostname or ""
+    limit = HOST_LIMITS.get(host, _DEFAULT_LIMIT)
+    if last_rate is not None and host in last_rate:
+        elapsed = time.time() - last_rate[host]
+        if elapsed < limit:
+            time.sleep(limit - elapsed)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            last_rate[url] = time.time() if last_rate is not None else None
+            if last_rate is not None:
+                last_rate[host] = time.time()
             return resp.read()
     except urllib.error.HTTPError as e:
         logger.warning("HTTP %s em %s", e.code, url)
@@ -286,10 +302,16 @@ class MetaSearch:
             raise ValueError(f"Fontes desconhecidas: {unknown}. Disponíveis: {AVAILABLE_SOURCES}")
         self.sources = sources
         self._last_rate: dict[str, float] = {}
-        # Importação lazy para evitar import circular
-        from sources import (
-            PubMed, SciELO, LILACS, BDTD, OpenAlex, ArXiv, BioRxiv
-        )
+        # Import tolerante: funciona com skill dir no sys.path
+        # (`from meta_search import ...`) ou como pacote.
+        try:
+            from sources import (
+                PubMed, SciELO, LILACS, BDTD, OpenAlex, ArXiv, BioRxiv
+            )
+        except ImportError:  # pragma: no cover
+            from .sources import (  # type: ignore[no-redef]
+                PubMed, SciELO, LILACS, BDTD, OpenAlex, ArXiv, BioRxiv
+            )
         self._handlers = {
             "pubmed": PubMed(self._last_rate),
             "scielo": SciELO(self._last_rate),

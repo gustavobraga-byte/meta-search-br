@@ -444,3 +444,79 @@ class TestAuditTrail:
         p = make_paper(raw={"data": "original"})
         assert p.raw == {"data": "original"}
         assert p.raw_hash
+
+
+# ════════════════════════════════════════════════════════════
+# TESTES DAS CORREÇÕES (hosts reais, paginação, rate-limit)
+# ════════════════════════════════════════════════════════════
+
+class TestSourcesReais:
+    def test_scielo_base_nao_e_nxdomain(self):
+        from sources import SciELO
+        assert SciELO.BASE == "https://search.scielo.org"
+        assert "api.scielo.org" not in SciELO.BASE
+
+    def test_bdtd_nao_usa_oai_morto(self):
+        import sources as S
+        import inspect
+        src = inspect.getsource(S.BDTD.search)
+        assert "bdtd.ibict.br/oai" not in src
+        assert "type:dissertation" in src
+
+    def test_bdtd_retorna_proveniencia_honesta(self):
+        from sources import BDTD
+        fake = {"results": [{
+            "title": "Tese X", "publication_year": 2022,
+            "authorships": [{"author": {"display_name": "Silva A"}}],
+            "doi": "https://doi.org/10.0000/tese",
+            "id": "https://openalex.org/W1", "type": "dissertation",
+            "language": "pt",
+            "primary_location": {"source": {"display_name": "Repositório Y"}},
+            "keywords": [],
+        }]}
+        with patch("sources._http_json", return_value=fake):
+            ps = BDTD({}).search("dengue", max_results=5)
+        assert len(ps) == 1
+        assert ps[0].source == "openalex"  # proveniência verdadeira
+        assert ps[0].document_type == "thesis"
+
+    def test_biorxiv_pagina_ate_preencher(self):
+        from sources import BioRxiv
+        page1 = {"collection": [
+            {"title": "Outros tema", "date": "2024-01-01", "authors": "A; B",
+             "doi": "10.1101/1", "version": "1", "abstract": "x"},
+        ], "count": 100}
+        page2 = {"collection": [
+            {"title": "Dengue spike", "date": "2024-02-01", "authors": "C",
+             "doi": "10.1101/2", "version": "1", "abstract": "y"},
+        ], "count": 100}
+        with patch("sources._http_json", side_effect=[page1, page2]):
+            ps = BioRxiv({}).search("dengue", max_results=1)
+        assert len(ps) == 1
+        assert "Dengue" in ps[0].title
+
+
+class TestRateLimitPorHost:
+    def test_throttle_por_host_nao_por_url(self):
+        import meta_search as MS
+
+        chamadas = []
+
+        class Resp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b"{}"
+
+        def fake_urlopen(req, timeout=None):
+            chamadas.append(req.full_url)
+            return Resp()
+
+        sleeps = []
+        lr: dict = {}
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            with patch("meta_search.time.sleep", side_effect=lambda s: sleeps.append(s)):
+                MS._http_get("https://api.openalex.org/works?x=1", last_rate=lr)
+                MS._http_get("https://api.openalex.org/works?x=2", last_rate=lr)
+        assert len(chamadas) == 2
+        assert len(sleeps) == 1  # 2a chamada ao mesmo host sofreu throttle
+        assert "api.openalex.org" in lr  # chave = host, não URL

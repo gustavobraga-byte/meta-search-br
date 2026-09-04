@@ -149,7 +149,10 @@ class PubMed:
 
 class SciELO:
     name = "scielo"
-    BASE = "https://api.scielo.org"
+    # Host real de busca (api.scielo.org não existe — NXDOMAIN).
+    # Nota: search.scielo.org possui WAF que bloqueia robôs/datacenters
+    # (HTTP 403); nesses casos a busca retorna [] e o portal deve ser usado.
+    BASE = "https://search.scielo.org"
 
     def __init__(self, last_rate: dict[str, float]):
         self._last_rate = last_rate
@@ -158,10 +161,10 @@ class SciELO:
         self, query: str, year_range: tuple[int, int] | None = None,
         max_results: int = 50, language: str | None = None,
     ) -> list[Paper]:
-        # SciELO API v1: /articles?q=...&from=0&count=...
-        url = f"{self.BASE}/articles?q={urllib.parse.quote(query)}&from=0&count={max_results}"
-        if year_range:
-            url += f"&filter[year]={year_range[0]}-{year_range[1]}"
+        # SciELO Search: /?q=...&format=json&count=...
+        url = f"{self.BASE}/?q={urllib.parse.quote(query)}&format=json&count={max_results}"
+        if language in ("pt", "en", "es"):
+            url += f"&filter[la]={language}"
         try:
             data = _http_json(url, last_rate=self._last_rate, timeout=20.0)
         except Exception as e:
@@ -169,27 +172,37 @@ class SciELO:
             return []
 
         papers = []
-        for item in (data if isinstance(data, list) else data.get("articles", [])):
-            title = (item.get("title") or "").strip()
+        docs = data if isinstance(data, list) else (
+            data.get("articles") or data.get("docs") or data.get("results") or []
+        )
+        for item in docs:
+            if not isinstance(item, dict):
+                continue
+            title = (item.get("title") or item.get("ti") or "").strip()
+            if isinstance(title, list):
+                title = (title[0] if title else "").strip()
             if not title:
                 continue
             year = None
-            pub = item.get("publication_date") or item.get("year") or ""
+            pub = item.get("publication_date") or item.get("year") or item.get("da") or ""
             m = re.search(r"\b(19|20)\d{2}\b", str(pub))
             if m:
                 year = int(m.group(0))
-            authors_raw = item.get("authors") or []
+            authors_raw = item.get("authors") or item.get("au") or []
             authors = []
             for a in authors_raw:
                 if isinstance(a, dict):
-                    name = a.get("name") or a.get("given_names", "") + " " + a.get("surname", "")
+                    name = a.get("name") or (a.get("given_names", "") + " " + a.get("surname", ""))
                 else:
                     name = str(a)
-                name = name.strip()
+                name = (name or "").strip()
                 if name:
                     authors.append(name)
             doi = _normalize_doi(item.get("doi"))
             url_p = item.get("url") or (f"https://doi.org/{doi}" if doi else None)
+            if isinstance(url_p, list):
+                url_p = url_p[0] if url_p else None
+            kw = item.get("keywords") or item.get("kw") or []
             papers.append(Paper(
                 title=title,
                 authors=authors,
@@ -197,11 +210,11 @@ class SciELO:
                 source=self.name,
                 doi=doi,
                 url=url_p,
-                abstract=(item.get("abstract") or "").strip() or None,
-                journal=item.get("journal") or item.get("title_journal"),
-                keywords=item.get("keywords") or [],
+                abstract=((item.get("abstract") or item.get("ab") or "").strip() or None),
+                journal=item.get("journal") or item.get("title_journal") or item.get("ta"),
+                keywords=kw if isinstance(kw, list) else [kw],
                 document_type=item.get("document_type") or "article",
-                language=item.get("language"),
+                language=item.get("language") or item.get("la"),
                 retrieved_at=_now_iso(),
                 raw=item,
                 raw_hash=_hash_payload(item),
@@ -313,7 +326,12 @@ class LILACS:
 
 class BDTD:
     name = "bdtd"
-    BASE = "https://bdtd.ibict.br/oai/request"
+    # O endpoint OAI-PMH do IBICT (bdtd.ibict.br/oai/request) foi desativado
+    # (HTTP 404) e o portal VuFind/OasisBR possui challenge anti-robôs.
+    # Implementação honesta: teses/dissertações brasileiras via índice OpenAlex
+    # (filtro type:dissertation + afiliação BR). Registros retornados carregam
+    # source='openalex' (proveniência verdadeira).
+    OA_BASE = "https://api.openalex.org"
 
     def __init__(self, last_rate: dict[str, float]):
         self._last_rate = last_rate
@@ -322,90 +340,94 @@ class BDTD:
         self, query: str, year_range: tuple[int, int] | None = None,
         max_results: int = 50, language: str | None = None,
     ) -> list[Paper]:
-        # OAI-PMH ListRecords com filtro por query em all fields
         url = (
-            f"{self.BASE}?verb=ListRecords"
-            f"&metadataPrefix=oai_dc"
-            f"&set=bdtd"
-            f"&all={urllib.parse.quote(query)}"
+            f"{self.OA_BASE}/works?search={urllib.parse.quote(query)}"
+            f"&per-page={min(max_results, 200)}"
+            "&filter=type:dissertation,authorships.institutions.country_code:br"
         )
+        if year_range:
+            url += f",publication_year:{year_range[0]}-{year_range[1]}"
+        if language in ("pt", "en", "es"):
+            url += f",language:{language}"
         try:
-            xml_bytes = _http_get(url, last_rate=self._last_rate, timeout=30.0)
+            data = _http_json(url, last_rate=self._last_rate, timeout=30.0)
         except Exception as e:
             logger.warning("BDTD search falhou: %s", e)
             return []
 
-        ns = {
-            "oai": "http://www.openarchives.org/OAI/2.0/",
-            "dc": "http://purl.org/dc/elements/1.1/",
-        }
         papers = []
-        try:
-            root = ET.fromstring(xml_bytes)
-        except ET.ParseError:
-            return []
-
-        for record in root.findall(".//oai:record", ns):
-            metadata = record.find("oai:metadata", ns)
-            if metadata is None:
-                continue
-            dc = metadata.find("dc:dc", ns)
-            if dc is None:
-                continue
-            title_el = dc.find("dc:title", ns)
-            title = (title_el.text or "").strip() if title_el is not None else ""
+        for item in data.get("results", []):
+            title = (item.get("title") or "").strip()
             if not title:
                 continue
-            authors = [
-                (c.text or "").strip()
-                for c in dc.findall("dc:creator", ns) if c.text
-            ]
-            date_el = dc.find("dc:date", ns)
-            year = None
-            if date_el is not None and date_el.text:
-                m = re.search(r"\b(19|20)\d{2}\b", date_el.text)
-                if m:
-                    year = int(m.group(0))
-            if year_range and (not year or not (year_range[0] <= year <= year_range[1])):
-                continue
-            subject_el = dc.find("dc:subject", ns)
-            keywords = []
-            if subject_el is not None and subject_el.text:
-                keywords = [s.strip() for s in subject_el.text.split(";") if s.strip()]
-            desc_el = dc.find("dc:description", ns)
-            abstract = (desc_el.text or "").strip() or None
-            id_el = dc.find("dc:identifier", ns)
-            url_p = None
-            doi = None
-            if id_el is not None and id_el.text:
-                txt = id_el.text.strip()
-                if "doi.org/" in txt.lower():
-                    doi = txt.split("doi.org/")[-1]
-                else:
-                    url_p = txt
+            authors = []
+            for a in item.get("authorships", []) or []:
+                au = a.get("author", {}) or {}
+                name = au.get("display_name")
+                if name:
+                    authors.append(name)
+            year = item.get("publication_year")
+            doi_raw = item.get("doi")
+            doi = _normalize_doi(doi_raw) if doi_raw else None
+            url_p = f"https://doi.org/{doi}" if doi else item.get("id")
+            journal_loc = item.get("primary_location") or {}
+            src = journal_loc.get("source") or {}
+            journal = src.get("display_name") if isinstance(src, dict) else None
             papers.append(Paper(
                 title=title,
                 authors=authors,
-                year=year,
-                source=self.name,
-                doi=_normalize_doi(doi),
+                year=year if isinstance(year, int) else None,
+                source="openalex",  # proveniência verdadeira (índice OpenAlex)
+                doi=doi,
                 url=url_p,
-                abstract=abstract,
-                journal=None,
-                keywords=keywords,
+                abstract=None,  # OpenAlex usa inverted index; não reconstruímos
+                journal=journal,
+                keywords=[
+                    k.get("display_name", "")
+                    for k in (item.get("keywords") or [])
+                    if k.get("display_name")
+                ],
                 document_type="thesis",
-                language="pt",
+                language=item.get("language"),
                 retrieved_at=_now_iso(),
-                raw={"title": title, "creators": authors, "date": year},
-                raw_hash=_hash_payload({"title": title, "creators": authors, "date": year}),
+                raw=item,
+                raw_hash=_hash_payload(item),
             ))
-            if len(papers) >= max_results:
-                break
         return papers
 
     def get_by_doi(self, doi: str) -> Paper | None:
-        results = self.search(f"{doi}", max_results=1)
-        return results[0] if results else None
+        try:
+            url = f"{self.OA_BASE}/works/doi:{urllib.parse.quote(doi)}"
+            item = _http_json(url, last_rate=self._last_rate, timeout=15.0)
+        except Exception:
+            return None
+        if not item or "id" not in item:
+            return None
+        title = (item.get("title") or "").strip()
+        if not title:
+            return None
+        authors = []
+        for a in item.get("authorships", []) or []:
+            au = a.get("author", {}) or {}
+            name = au.get("display_name")
+            if name:
+                authors.append(name)
+        return Paper(
+            title=title,
+            authors=authors,
+            year=item.get("publication_year"),
+            source="openalex",
+            doi=_normalize_doi(item.get("doi")),
+            url=f"https://doi.org/{doi}",
+            abstract=None,
+            journal=None,
+            keywords=[],
+            document_type=item.get("type") or "article",
+            language=item.get("language"),
+            retrieved_at=_now_iso(),
+            raw=item,
+            raw_hash=_hash_payload(item),
+        )
 
 
 # ════════════════════════════════════════════════════════════════
@@ -555,8 +577,22 @@ class ArXiv:
             f"{self.BASE}/query?search_query=all:{urllib.parse.quote(query)}"
             f"&start=0&max_results={max_results}"
         )
+        import urllib.error as _urlerr
         try:
             xml_bytes = _http_get(url, last_rate=self._last_rate, timeout=30.0)
+        except _urlerr.HTTPError as e:
+            if e.code in (429, 503):
+                # arXiv pede backoff explícito; 1 retry após 20s
+                logger.warning("arXiv throttled (HTTP %s); aguardando 20s p/ retry", e.code)
+                time.sleep(20)
+                try:
+                    xml_bytes = _http_get(url, last_rate=self._last_rate, timeout=60.0)
+                except Exception as e2:
+                    logger.warning("arXiv search falhou: %s", e2)
+                    return []
+            else:
+                logger.warning("arXiv search falhou: %s", e)
+                return []
         except Exception as e:
             logger.warning("arXiv search falhou: %s", e)
             return []
@@ -641,55 +677,64 @@ class BioRxiv:
         max_results: int = 50, language: str | None = None,
     ) -> list[Paper]:
         # bioRxiv API: /details/biorxiv/{start_date}/{end_date}/{cursor}
-        # Para busca por query livre, usamos OpenAlex como atalho (cobre bioRxiv).
-        # Aqui fazemos busca por intervalo — limitada. Para query livre, fallback OpenAlex.
+        # Sem busca full-text: pagina pelo cursor e filtra client-side.
+        # Janela padrão: últimos 24 meses (evita baixar o acervo inteiro).
+        from datetime import date as _date, timedelta as _td
         if year_range:
             start = f"{year_range[0]}-01-01"
             end = f"{year_range[1]}-12-31"
         else:
-            start = "2020-01-01"
-            end = "2026-12-31"
-        url = f"{self.BASE}/details/biorxiv/{start}/{end}/0/json"
-        try:
-            data = _http_json(url, last_rate=self._last_rate, timeout=30.0)
-        except Exception as e:
-            logger.warning("bioRxiv search falhou: %s", e)
-            return []
-        collection = data.get("collection", [])
-        q = query.lower()
-        papers = []
-        for item in collection:
-            title = (item.get("title") or "").strip()
-            if not title:
-                continue
-            if q and q not in title.lower():
-                # Filtragem client-side básica; query em abstract é feita em iteração
-                if not item.get("abstract") or q not in (item.get("abstract") or "").lower():
+            today = _date.today()
+            start = str(today - _td(days=730))
+            end = str(today)
+        q = (query or "").lower()
+        papers: list[Paper] = []
+        cursor = 0
+        for _ in range(20):  # teto de 20 páginas
+            url = f"{self.BASE}/details/biorxiv/{start}/{end}/{cursor}/json"
+            try:
+                data = _http_json(url, last_rate=self._last_rate, timeout=30.0)
+            except Exception as e:
+                logger.warning("bioRxiv search falhou: %s", e)
+                break
+            collection = data.get("collection", [])
+            if not collection:
+                break
+            for item in collection:
+                title = (item.get("title") or "").strip()
+                if not title:
                     continue
-            year = None
-            date = item.get("date") or ""
-            m = re.search(r"\b(19|20)\d{2}\b", date)
-            if m:
-                year = int(m.group(0))
-            authors = [a.strip() for a in (item.get("authors") or "").split(";") if a.strip()]
-            doi = _normalize_doi(item.get("doi"))
-            papers.append(Paper(
-                title=title,
-                authors=authors,
-                year=year,
-                source=self.name,
-                doi=doi,
-                url=f"https://www.biorxiv.org/content/{item.get('doi', '')}v{item.get('version', '1')}.full",
-                abstract=(item.get("abstract") or "").strip() or None,
-                journal="bioRxiv",
-                keywords=[],
-                document_type="preprint",
-                language="en",
-                retrieved_at=_now_iso(),
-                raw=item,
-                raw_hash=_hash_payload(item),
-            ))
-            if len(papers) >= max_results:
+                if q and q not in title.lower():
+                    # Filtragem client-side básica; query em abstract é feita em iteração
+                    if not item.get("abstract") or q not in (item.get("abstract") or "").lower():
+                        continue
+                year = None
+                date = item.get("date") or ""
+                m = re.search(r"\b(19|20)\d{2}\b", date)
+                if m:
+                    year = int(m.group(0))
+                authors = [a.strip() for a in (item.get("authors") or "").split(";") if a.strip()]
+                doi = _normalize_doi(item.get("doi"))
+                papers.append(Paper(
+                    title=title,
+                    authors=authors,
+                    year=year,
+                    source=self.name,
+                    doi=doi,
+                    url=f"https://www.biorxiv.org/content/{item.get('doi', '')}v{item.get('version', '1')}.full",
+                    abstract=(item.get("abstract") or "").strip() or None,
+                    journal="bioRxiv",
+                    keywords=[],
+                    document_type="preprint",
+                    language="en",
+                    retrieved_at=_now_iso(),
+                    raw=item,
+                    raw_hash=_hash_payload(item),
+                ))
+                if len(papers) >= max_results:
+                    return papers
+            cursor += len(collection)
+            if not collection or data.get("count", 0) <= cursor:
                 break
         return papers
 
